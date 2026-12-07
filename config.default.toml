@@ -1,0 +1,103 @@
+# ControllerX config
+# Key names: A-Z, 0-9, F1-F12, Space, Tab, CapsLock, Escape, Enter, Backspace, Grave,
+#   LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt, LeftWin,
+#   Up, Down, Left, Right, Insert, Delete, Home, End, PageUp, PageDown,
+#   Minus, Equals, LeftBracket, RightBracket, Backslash, Semicolon, Apostrophe,
+#   Comma, Period, Slash, Numpad0-9, NumpadEnter, ...
+# Mouse: MouseLeft, MouseRight, MouseMiddle, Mouse4, Mouse5,
+#        WheelUp, WheelDown, WheelLeft, WheelRight
+#
+# Defaults below were converted from the GeekVice "Fortnite" share code.
+
+# Turns emulation on/off (on release). ON takes the keyboard & mouse away from
+# Windows; OFF gives them back. This key is always swallowed (never reaches Windows).
+toggle_key = "Grave"
+# Quit: hold all of these together. Works in both modes. Empty = no quit keys.
+quit_keys = ["LeftCtrl", "LeftAlt", "End"]
+# Start with emulation already on?
+start_enabled = false
+# Beep when toggling (useful when the console is hidden behind a fullscreen game).
+beep = true
+# How often the virtual controller is updated.
+update_rate_hz = 1000
+# Which USB devices to take from Windows while ON. Empty = every USB
+# keyboard and mouse. Otherwise, parts of device instance IDs, e.g.
+#   devices = ["VID_046D&PID_C539", "VID_1532&PID_0084"]
+# Run `ControllerX --list` to see them.
+devices = []
+
+# ---------------------------------------------------------------------------
+# Mouse -> right stick
+# ---------------------------------------------------------------------------
+[mouse]
+# GeekVice "sensitivity". Tuned for ~800 DPI; halve it at 1600 DPI.
+sensitivity_x = 200
+sensitivity_y = 200
+# Averaging window in milliseconds. Higher = smoother but more latency.
+smoothing = 15
+# Response exponent, GeekVice style: 64 = linear.
+# < 64 boosts small movements, > 64 dampens them (more precision, less speed).
+curve = 64
+# Response curve points [input %, output %], applied after `curve`.
+# Identity (linear) by default, same as the GeekVice config.
+curve_points = [[25, 25], [50, 50], [75, 75], [100, 100]]
+# Anti-deadzone, in % of the stick. Any movement starts at least this far out,
+# which jumps over the game's own deadzone. Set it to the game's deadzone %.
+deadzone_compensation = 0
+invert_y = false
+
+# Separate tuning while aiming down sights (while `key` is held).
+[mouse.ads]
+key = "MouseRight"
+sensitivity_x = 100
+sensitivity_y = 100
+smoothing = 15
+curve = 64
+curve_points = [[25, 25], [50, 50], [75, 75], [100, 100]]
+deadzone_compensation = 0
+
+# ---------------------------------------------------------------------------
+# Keys -> left stick
+# ---------------------------------------------------------------------------
+[movement]
+up = ["W"]
+down = ["S"]
+left = ["A"]
+right = ["D"]
+# Opposing keys held together: "last" = last pressed wins, "neutral" = cancel out.
+socd = "last"
+# Hold a walk key to scale the left stick down to `walk_scale` %.
+walk_keys = []
+walk_scale = 50
+
+# ---------------------------------------------------------------------------
+# Buttons. Targets: A B X Y LB RB LT RT Back Start Guide LS RS
+#                   DpadUp DpadDown DpadLeft DpadRight
+# ---------------------------------------------------------------------------
+# Converted from the GeekVice (Switch) layout by button position:
+#   Switch B/A/Y/X -> Xbox A/B/X/Y, L/R -> LB/RB, ZL/ZR -> LT/RT,
+#   Minus -> Back, Plus -> Start. Esc (Home on the Switch) also goes to Start.
+[buttons]
+A = ["Space"]
+B = ["C", "Mouse4"]
+X = ["R"]
+Y = ["F"]
+LB = ["Q", "WheelDown"]
+RB = ["E", "WheelUp"]
+LT = ["MouseRight"]
+RT = ["MouseLeft"]
+Back = ["CapsLock"]
+Start = ["Tab", "Escape"]
+LS = ["LeftShift"]
+RS = ["LeftCtrl", "MouseMiddle", "Mouse5"]
+DpadUp = ["Up", "F1"]
+DpadDown = ["Down", "2"]
+DpadLeft = ["Left", "1"]
+DpadRight = ["Right", "3"]
+
+# The wheel has no "held" state, so each notch becomes a short button tap.
+[wheel]
+hold_ms = 50
+gap_ms = 40
+# Max taps queued from a fast scroll.
+max_queued = 3
