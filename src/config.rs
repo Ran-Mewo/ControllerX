@@ -338,6 +338,8 @@ mod tests {
         assert!(matches!(rmb[..], [Action::LeftTrigger]));
         assert_eq!(s.hip.exponent, 1.0);
         assert_eq!(s.hip.window, Duration::from_millis(15));
+        assert_eq!(s.hip.deadzone, 0.06);
+        assert_eq!(s.ads.deadzone, 0.06);
     }
 
     #[test]

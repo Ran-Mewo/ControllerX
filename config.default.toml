@@ -41,20 +41,24 @@ curve = 64
 # Response curve points [input %, output %], applied after `curve`.
 # Identity (linear) by default, same as the GeekVice config.
 curve_points = [[25, 25], [50, 50], [75, 75], [100, 100]]
-# Anti-deadzone, in % of the stick. Any movement starts at least this far out,
-# which jumps over the game's own deadzone. Set it to the game's deadzone %.
-deadzone_compensation = 0
+# Anti-deadzone, in % of the stick. Any mouse movement, however slow, pushes the
+# stick at least this far, past the game's own deadzone. A real stick does the
+# same when you nudge it. Set it to the game's right stick deadzone + 1 (Fortnite:
+# Settings > Controller > Right Stick Deadzone; at 5% use 6).
+# If very slow mouse movement doesn't turn the view, raise it. If the slowest
+# turn is too fast, lower it.
+deadzone_compensation = 6
 invert_y = false
 
 # Separate tuning while aiming down sights (while `key` is held).
 [mouse.ads]
 key = "MouseRight"
-sensitivity_x = 100
-sensitivity_y = 100
+sensitivity_x = 200
+sensitivity_y = 200
 smoothing = 15
 curve = 64
 curve_points = [[25, 25], [50, 50], [75, 75], [100, 100]]
-deadzone_compensation = 0
+deadzone_compensation = 6
 
 # ---------------------------------------------------------------------------
 # Keys -> left stick

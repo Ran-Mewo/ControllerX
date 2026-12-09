@@ -101,7 +101,7 @@ Windows won't let go of those, so ControllerX leaves them alone. It lists them i
 | Controller | Keys |
 |---|---|
 | Left stick | W A S D (when opposite keys are both held, the last one pressed wins) |
-| Right stick | Mouse (sensitivity 200, 100 while aiming down sights; smoothing 15 ms; curve 64 = linear) |
+| Right stick | Mouse (sensitivity 200, also while aiming down sights; smoothing 15 ms; curve 64 = linear; deadzone compensation 6%) |
 | RT / LT | Left / Right mouse |
 | A / B / X / Y | Space / C, Mouse4 / R / F |
 | LB / RB | Q, Wheel down / E, Wheel up |
@@ -110,8 +110,10 @@ Windows won't let go of those, so ControllerX leaves them alone. It lists them i
 | D-pad ↑ ↓ ← → | ↑ F1 / ↓ 2 / ← 1 / → 3 |
 
 Tuning tips:
-- Set the game's look curve to **Linear** and its right-stick deadzone as low as it goes. Then
-  raise `deadzone_compensation` until tiny mouse movements register.
+- Set `deadzone_compensation` to the game's right stick deadzone + 1 (Fortnite: Settings > Controller >
+  Right Stick Deadzone; the default 6 is for 5%). Otherwise slow, precise mouse movement is lost in the
+  deadzone. If the slowest movement doesn't turn the view, raise it; if the slowest turn is too fast, lower it.
+- Set the game's look curve to **Linear** so the mouse feels 1:1.
 - `sensitivity_*` assumes about 800 DPI. Halve it at 1600 DPI.
 - Fast flicks max out the stick. That's a limit of controller input. A higher in-game look speed
   with a lower `sensitivity` here leaves more headroom.

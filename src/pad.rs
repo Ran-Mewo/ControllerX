@@ -183,6 +183,72 @@ impl Profile {
     }
 }
 
+/// Longest gap between two mouse reports that still counts as one movement.
+const MAX_GAP: Duration = Duration::from_millis(80);
+
+/// Mouse counts that arrived on one controller tick.
+struct Report {
+    at: Instant,
+    /// Gap since the previous report, if there was one recently: the time these
+    /// counts took to gather. They are played back over the same time after `at`.
+    gap: Option<Duration>,
+    dx: i64,
+    dy: i64,
+}
+
+/// Mouse velocity from the recent reports.
+///
+/// A plain moving average breaks down for slow, precise movement: the mouse then
+/// sends a report only every 20-80 ms, so the average pulses between a blip and
+/// zero. Instead, each report's counts are played back evenly over the gap since
+/// the report before it, and that is averaged over `window`. Slow movement gives
+/// a steady stick. Fast movement (a report every 1-2 ms) is the same moving
+/// average as before, 1-2 ms later. Every count is used exactly once, so the aim
+/// ends up where the mouse went.
+#[derive(Default)]
+struct Velocity {
+    reports: VecDeque<Report>,
+}
+
+impl Velocity {
+    fn push(&mut self, at: Instant, dx: i64, dy: i64) {
+        let gap = self.reports.back().map(|r| at.duration_since(r.at)).filter(|g| !g.is_zero() && *g <= MAX_GAP);
+        self.reports.push_back(Report { at, gap, dx, dy });
+    }
+
+    fn clear(&mut self) {
+        self.reports.clear();
+    }
+
+    /// Counts per ms at `now`.
+    fn at(&mut self, now: Instant, window: Duration) -> (f64, f64) {
+        let done = |r: &Report| now.duration_since(r.at) >= window + r.gap.unwrap_or_default();
+        // Keep the newest: the next report measures its gap from it.
+        while self.reports.len() > 1 && done(&self.reports[0]) {
+            self.reports.pop_front();
+        }
+        let w = window.as_secs_f64();
+        let (mut sx, mut sy) = (0.0, 0.0);
+        for r in &self.reports {
+            let age = now.duration_since(r.at).as_secs_f64();
+            // Share of the counts played back inside the window (0..w seconds ago).
+            let share = match r.gap {
+                Some(g) => {
+                    let g = g.as_secs_f64();
+                    (age.min(w) - (age - g).max(0.0)).max(0.0) / g
+                }
+                // After a pause the gap is unknown: count it all at once, like a plain average.
+                None if age < w => 1.0,
+                None => 0.0,
+            };
+            sx += r.dx as f64 * share;
+            sy += r.dy as f64 * share;
+        }
+        let ms = w * 1000.0;
+        (sx / ms, sy / ms)
+    }
+}
+
 fn axis_i16(v: f64) -> i16 {
     (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
@@ -193,7 +259,7 @@ pub fn run(settings: Arc<Settings>, shared: Arc<Mutex<Shared>>, mut pad: Xbox360
     let s = &*settings;
     let period = Duration::from_secs_f64(1.0 / s.update_rate_hz as f64);
     let mut next = Instant::now();
-    let mut history: VecDeque<(Instant, i64, i64)> = VecDeque::new();
+    let mut velocity = Velocity::default();
     let mut taps = [Tap::default(); 4];
     let mut last: Option<XGamepad> = None;
     let mut failing = false;
@@ -234,20 +300,16 @@ pub fn run(settings: Arc<Settings>, shared: Arc<Mutex<Shared>>, mut pad: Xbox360
         };
 
         let report = if !enabled {
-            history.clear();
+            velocity.clear();
             taps = [Tap::default(); 4];
             XGamepad::default()
         } else {
             let profile = if ads { &s.ads } else { &s.hip };
             if dx != 0 || dy != 0 {
-                history.push_back((now, dx, dy));
+                velocity.push(now, dx, dy);
             }
-            while history.front().is_some_and(|&(t, _, _)| now.duration_since(t) >= profile.window) {
-                history.pop_front();
-            }
-            let (sx, sy) = history.iter().fold((0i64, 0i64), |(ax, ay), &(_, x, y)| (ax + x, ay + y));
-            let ms = profile.window.as_secs_f64() * 1000.0;
-            let (rx, mut ry) = profile.stick(sx as f64 / ms, sy as f64 / ms);
+            let (vx, vy) = velocity.at(now, profile.window);
+            let (rx, mut ry) = profile.stick(vx, vy);
             if s.invert_y {
                 ry = -ry;
             }
@@ -331,5 +393,70 @@ mod tests {
         assert!(t.tick(t0 + Duration::from_millis(91), hold, gap));
         assert!(!t.tick(t0 + Duration::from_millis(200), hold, gap));
         assert!(!t.tick(t0 + Duration::from_millis(300), hold, gap));
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Feed `counts(tick)` at 1 kHz and return the x velocity at every tick.
+    fn run_velocity(ticks: u64, counts: impl Fn(u64) -> i64) -> Vec<f64> {
+        let (t0, w) = (Instant::now(), ms(15));
+        let mut v = Velocity::default();
+        (0..ticks)
+            .map(|i| {
+                let now = t0 + ms(i);
+                if counts(i) != 0 {
+                    v.push(now, counts(i), 0);
+                }
+                v.at(now, w).0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fast_movement_is_a_steady_average() {
+        // 500 Hz mouse, 4 counts per report, for 60 ms.
+        let v = run_velocity(100, |i| if i < 60 && i.is_multiple_of(2) { 4 } else { 0 });
+        for (i, &x) in v.iter().enumerate().take(61).skip(17) {
+            assert!((x - 2.0).abs() < 1e-9, "tick {i}: {x}");
+        }
+        assert!(v[75..].iter().all(|&x| x == 0.0), "stops 15 ms after the movement");
+    }
+
+    #[test]
+    fn slow_movement_holds_steady() {
+        // One count every 40 ms: a plain 15 ms average would pulse 15 ms on, 25 ms off.
+        let v = run_velocity(300, |i| if i <= 200 && i.is_multiple_of(40) { 1 } else { 0 });
+        for (i, &x) in v.iter().enumerate().take(241).skip(55) {
+            assert!((x - 1.0 / 40.0).abs() < 1e-9, "tick {i}: {x}");
+        }
+        assert!(v[255..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn nudge_after_a_flick_ignores_the_flick() {
+        // A fast flick, a 50 ms pause, then a single count.
+        let v = run_velocity(150, |i| match i {
+            0..20 if i.is_multiple_of(2) => 20,
+            68 => 1,
+            _ => 0,
+        });
+        assert_eq!(v[67], 0.0);
+        assert!(v[68..83].iter().all(|&x| x <= 1.0 / 50.0 + 1e-9));
+        assert!((v[83] - 1.0 / 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn every_count_is_used_once() {
+        let counts = |i: u64| match i {
+            0..40 if i.is_multiple_of(2) => 7,
+            60..300 if i.is_multiple_of(23) => 1,
+            320..330 => -3,
+            _ => 0,
+        };
+        let total: i64 = (0..500).map(counts).sum();
+        let played: f64 = run_velocity(500, counts).iter().sum(); // counts/ms x 1 ms ticks
+        assert!((played - total as f64).abs() < 1e-6, "{played} vs {total}");
     }
 }
