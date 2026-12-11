@@ -2,20 +2,44 @@
 
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Devices::Usb::*;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
 use crate::hid::Descriptor;
+
+/// Tells `read_loop` to stop, waking it at once.
+pub struct Stop(HANDLE);
+
+// An event handle can be set from any thread.
+unsafe impl Send for Stop {}
+unsafe impl Sync for Stop {}
+
+impl Stop {
+    pub fn new() -> Stop {
+        Stop(unsafe { CreateEventW(null(), 1, 0, null()) })
+    }
+
+    pub fn set(&self) {
+        unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
 
 pub struct UsbHid {
     file: HANDLE,
@@ -120,8 +144,9 @@ impl UsbHid {
     ///
     /// Several reads are kept queued, so the USB controller has a request ready
     /// at every poll and reports arrive at the mouse's full, even rate (with a
-    /// single read at a time, polls in between are skipped).
-    pub fn read_loop(&self, stop: &AtomicBool, mut on_report: impl FnMut(&[u8]) -> bool) -> Result<(), u32> {
+    /// single read at a time, polls in between are skipped). The thread sleeps
+    /// until a report arrives or `stop` is set - no polling.
+    pub fn read_loop(&self, stop: &Stop, mut on_report: impl FnMut(&[u8]) -> bool) -> Result<(), u32> {
         const DEPTH: usize = 4;
         let mut bufs = vec![vec![0u8; self.read_len]; DEPTH];
         // Boxed so the OVERLAPPED structs never move while a read is pending.
@@ -146,7 +171,7 @@ impl UsbHid {
         };
 
         let mut result = Ok(());
-        if events.iter().any(|e| e.is_null()) {
+        if events.iter().any(|e| e.is_null()) || stop.0.is_null() {
             result = Err(unsafe { GetLastError() });
         } else {
             for (i, p) in pending.iter_mut().enumerate() {
@@ -159,9 +184,11 @@ impl UsbHid {
         }
 
         let mut i = 0;
-        while result.is_ok() && !stop.load(Ordering::SeqCst) {
-            if unsafe { WaitForSingleObject(events[i], 100) } == WAIT_TIMEOUT {
-                continue;
+        while result.is_ok() {
+            // Reads complete in the order they were queued: wait for the oldest.
+            let wait = [events[i], stop.0];
+            if unsafe { WaitForMultipleObjects(2, wait.as_ptr(), 0, INFINITE) } != WAIT_OBJECT_0 {
+                break; // stop
             }
             let mut got = 0u32;
             let ok = unsafe { WinUsb_GetOverlappedResult(self.wu, &ovs[i], &mut got, 0) } != 0;

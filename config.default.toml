@@ -9,7 +9,7 @@
 #
 # Defaults below were converted from the GeekVice "Fortnite" share code.
 
-# Turns emulation on/off (on release). ON takes the keyboard & mouse away from
+# Turns emulation on/off, the moment it is pressed. ON takes the keyboard & mouse away from
 # Windows; OFF gives them back. This key is always swallowed (never reaches Windows).
 toggle_key = "Grave"
 # Quit: hold all of these together. Works in both modes. Empty = no quit keys.

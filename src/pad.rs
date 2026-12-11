@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::FRAC_1_SQRT_2;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,22 +13,47 @@ use crate::hid::Event;
 use crate::keys::{Input, MouseButton, Wheel};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 
-/// State shared between the input thread (writer) and the controller thread (reader).
+/// Wakes the controller thread when `Shared` changes (it sleeps while idle).
+static WAKE: Condvar = Condvar::new();
+
+/// State shared between the input threads (writers) and the controller thread (reader).
 #[derive(Default)]
 pub struct Shared {
-    pub enabled: bool,
-    pub quit: bool,
+    enabled: bool,
+    quit: bool,
+    /// Something changed since the controller thread last looked.
+    dirty: bool,
     /// Held inputs -> press order (used for "last pressed wins" on opposing directions).
     pressed: HashMap<Input, u64>,
     seq: u64,
     /// Raw mouse counts not yet consumed by the controller thread.
-    pub dx: i64,
-    pub dy: i64,
+    dx: i64,
+    dy: i64,
     /// Wheel notches not yet turned into button taps, indexed by `Wheel::index`.
-    pub wheel_taps: [u32; 4],
+    wheel_taps: [u32; 4],
 }
 
 impl Shared {
+    fn changed(&mut self) {
+        self.dirty = true;
+        WAKE.notify_one();
+    }
+
+    /// Switch the controller on or off; everything held is let go.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.pressed.clear();
+        self.dx = 0;
+        self.dy = 0;
+        self.wheel_taps = [0; 4];
+        self.enabled = on;
+        self.changed();
+    }
+
+    pub fn set_quit(&mut self) {
+        self.quit = true;
+        self.changed();
+    }
+
     pub fn set_input(&mut self, input: Input, down: bool) {
         if down {
             if !self.pressed.contains_key(&input) {
@@ -38,6 +63,7 @@ impl Shared {
         } else {
             self.pressed.remove(&input);
         }
+        self.changed();
     }
 
     /// Apply a mouse event from a reader (motion, buttons, wheel).
@@ -46,6 +72,7 @@ impl Shared {
             Event::Move(dx, dy) if self.enabled => {
                 self.dx += dx as i64;
                 self.dy += dy as i64;
+                self.changed();
             }
             Event::Button(n, down) if self.enabled || !down => {
                 if let Some(b) = MouseButton::from_hid(n) {
@@ -62,14 +89,8 @@ impl Shared {
         if self.enabled && detents != 0 {
             let w = if detents > 0 { pos } else { neg };
             self.wheel_taps[w.index()] += detents.unsigned_abs();
+            self.changed();
         }
-    }
-
-    pub fn reset(&mut self) {
-        self.pressed.clear();
-        self.dx = 0;
-        self.dy = 0;
-        self.wheel_taps = [0; 4];
     }
 }
 
@@ -82,6 +103,16 @@ struct Tap {
 }
 
 impl Tap {
+    /// When this tap next changes what the controller shows (a held tap is
+    /// released, or the next queued one starts after the gap), if it will.
+    fn next_change(&self) -> Option<Instant> {
+        match (self.down_until, self.idle_at) {
+            (Some(t), _) => Some(t),
+            (None, Some(t)) if self.pending > 0 => Some(t),
+            _ => None,
+        }
+    }
+
     fn tick(&mut self, now: Instant, hold: Duration, gap: Duration) -> bool {
         if let Some(t) = self.down_until {
             if now < t {
@@ -220,6 +251,11 @@ impl Velocity {
         self.reports.clear();
     }
 
+    /// Every report has been fully played back: the stick rests until the next one.
+    fn idle(&self, now: Instant, window: Duration) -> bool {
+        self.reports.iter().all(|r| now.duration_since(r.at) >= window + r.gap.unwrap_or_default())
+    }
+
     /// Counts per ms at `now`.
     fn at(&mut self, now: Instant, window: Duration) -> (f64, f64) {
         let done = |r: &Report| now.duration_since(r.at) >= window + r.gap.unwrap_or_default();
@@ -253,24 +289,49 @@ fn axis_i16(v: f64) -> i16 {
     (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
+/// What the controller thread waits for before its next update.
+enum Next {
+    /// The stick is playing back mouse movement: the next sample, at `update_rate_hz`.
+    Sample,
+    /// A wheel tap changes at this moment (or an input changes before that).
+    At(Instant),
+    /// Nothing will change by itself: an input change.
+    Input,
+}
+
 pub fn run(settings: Arc<Settings>, shared: Arc<Mutex<Shared>>, mut pad: Xbox360Wired<Client>) {
     // Stay on time even while a game keeps every core busy.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
     let s = &*settings;
     let period = Duration::from_secs_f64(1.0 / s.update_rate_hz as f64);
-    let mut next = Instant::now();
+    let mut next_sample = Instant::now();
     let mut velocity = Velocity::default();
     let mut taps = [Tap::default(); 4];
     let mut last: Option<XGamepad> = None;
     let mut failing = false;
+    let mut wait = Next::At(Instant::now());
 
     loop {
-        next += period;
-        let now = Instant::now();
-        if next > now {
-            thread::sleep(next - now);
-        } else if now - next > Duration::from_millis(100) {
-            next = now; // we were stalled; don't try to catch up
+        match wait {
+            Next::Sample => {
+                next_sample += period;
+                let now = Instant::now();
+                if next_sample > now {
+                    thread::sleep(next_sample - now);
+                } else {
+                    next_sample = now; // fell behind: carry on from now, no catching up
+                }
+            }
+            Next::At(t) => {
+                let sh = shared.lock().unwrap();
+                let timeout = t.saturating_duration_since(Instant::now());
+                drop(WAKE.wait_timeout_while(sh, timeout, |sh| !sh.dirty));
+                next_sample = Instant::now();
+            }
+            Next::Input => {
+                drop(WAKE.wait_while(shared.lock().unwrap(), |sh| !sh.dirty));
+                next_sample = Instant::now();
+            }
         }
         let now = Instant::now();
 
@@ -279,6 +340,7 @@ pub fn run(settings: Arc<Settings>, shared: Arc<Mutex<Shared>>, mut pad: Xbox360
             if sh.quit {
                 break;
             }
+            sh.dirty = false;
             let (dx, dy) = (std::mem::take(&mut sh.dx), std::mem::take(&mut sh.dy));
             let new_taps = std::mem::take(&mut sh.wheel_taps);
             if !sh.enabled {
@@ -341,6 +403,18 @@ pub fn run(settings: Arc<Settings>, shared: Arc<Mutex<Shared>>, mut pad: Xbox360
                 }
             }
         }
+
+        // Keep sampling while the stick still plays back mouse movement (or the
+        // last update failed); otherwise sleep until a tap changes or an input does.
+        let window = s.hip.window.max(s.ads.window);
+        wait = if last != Some(report) || (enabled && !velocity.idle(now, window)) {
+            Next::Sample
+        } else {
+            match taps.iter().filter_map(Tap::next_change).min() {
+                Some(t) if enabled => Next::At(t),
+                _ => Next::Input,
+            }
+        };
     }
 }
 

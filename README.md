@@ -4,14 +4,16 @@ Keyboard + mouse → virtual Xbox 360 controller for Windows, written in Rust.
 
 ## How it works
 
-**`` ` `` (grave)** switches emulation ON and OFF. It switches when you let go of the key.
+**`` ` `` (grave)** switches emulation ON and OFF the moment you press it.
 
 - **ON:** your USB keyboard and mouse are taken away from Windows and drive only the controller.
   Games and apps can't see them at all.
 - **OFF:** they go back to Windows' own drivers. Windows gets your real hardware again. Nothing is
   simulated, so anti-cheat sees a normal keyboard and mouse.
 
-Each switch takes a second or two, and Windows plays its device disconnect/connect sounds.
+The controller and the keyboard switch instantly. Moving the mouse to its other driver takes Windows
+about half a second, so the mouse follows on its own just after (ON: aiming starts; OFF: the cursor
+comes back), and Windows plays its device disconnect/connect sounds.
 
 ### How the hiding works
 
@@ -59,29 +61,31 @@ start ON.
 The grave key never reaches Windows while ControllerX runs, so you can't type `` ` `` or `~`
 until you quit. Pick another `toggle_key` in `config.toml` if you need them.
 
-If you hold keys or mouse buttons while switching ON, ControllerX waits up to 2 s for you to let
-go. Then Windows sees them released before the devices go. Anything still held after that is
-released with a single simulated key-up, so it can't get stuck.
+If you hold keys or mouse buttons while switching ON, that device stays with Windows until you let
+go (its keys already reach the controller through the hook meanwhile). Windows sees every release
+for real, so nothing gets stuck and nothing is simulated.
+
+ControllerX sleeps until something happens: a key, a mouse report, a device being plugged in. With
+nothing to do it uses no CPU, and it needs about 2 MB of memory of its own.
 
 ### Safety nets
 
 You should never be left without a keyboard or mouse:
 
-- **The first time you switch ON**, ControllerX waits for any key press within 20 s. That proves
-  it can read the keyboard, and therefore the grave key. With no key press, it switches back OFF on
-  its own.
 - **Quitting** for any reason (quit keys, closing the window, Ctrl+C) switches OFF first.
-- **A crash** is covered by a separate watchdog process. It notices that ControllerX died, or
-  froze for 30 s, and gives the devices back.
+- **A crash** is covered by a separate watchdog process. It waits for ControllerX to exit, however
+  that happens, and gives the devices back.
 - **A power cut or blue screen** is covered by a startup task (`schtasks`, name starts with
   `ControllerX`). It runs `--restore` when Windows boots. It's removed again on a clean exit.
 - **The lock screen, admin (UAC) prompts and the Ctrl+Alt+Del screen** switch it OFF, so you can
   use them. Press `` ` `` again afterwards.
+- **Only readable devices are taken:** a device whose reports ControllerX can't decode goes straight
+  back to Windows.
 - **Every device is recorded** in `C:\ProgramData\ControllerX\held.txt` before it is switched, and
   removed from there once it is back. The watchdog, the startup task and `--restore` all use it.
 - **Manual fix:** if a device ever stays switched, run `ControllerX --restore`. It also repairs any
   USB keyboard or mouse left without its HID driver, even one ControllerX has no record of.
-  Giving back reinstalls Windows' own driver in place. It never removes the device.
+  Giving back reinstalls the driver the device had before, in place. It never removes the device.
 
 ### Picking devices
 

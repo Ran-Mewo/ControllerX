@@ -1,6 +1,7 @@
 //! ControllerX: keyboard + mouse -> virtual Xbox 360 controller.
 //!
-//! * The toggle key (grave by default) switches emulation ON and OFF.
+//! * The toggle key (grave by default) switches emulation ON and OFF the moment
+//!   it's pressed.
 //! * ON: your USB keyboard and mouse are moved onto Windows' WinUSB driver (same
 //!   trick as PadForge's "Use Only in PadForge"), so Windows - and therefore every
 //!   game and app - can't see them at all. We read them directly and drive a
@@ -8,6 +9,8 @@
 //!   PS/2, Bluetooth) are blocked with a low-level keyboard hook instead.
 //! * OFF: the devices go back to Windows' own drivers. Windows gets your real
 //!   hardware again - nothing is simulated.
+//! * Moving devices takes Windows a few hundred ms each, so it happens in the
+//!   background (`switcher`): the controller and the keyboard switch at once.
 //! * On exit (or crash, via the watchdog / boot task) the devices go back too.
 
 // The exe is named ControllerX.
@@ -16,10 +19,10 @@
 mod config;
 mod hid;
 mod hook;
-mod inject;
 mod keys;
 mod pad;
 mod safety;
+mod switcher;
 mod usbtake;
 mod winusb;
 
@@ -27,7 +30,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,36 +38,40 @@ use hid::{Decoder, Event};
 use keys::{Input, usage};
 use pad::Shared;
 use safety::Watchdog;
+use switcher::Switcher;
 use windows_sys::Win32::Foundation::BOOL;
 use windows_sys::Win32::System::Console::{CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::Diagnostics::Debug::Beep;
-use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 use winusb::UsbHid;
 
 const VIGEM_HELP: &str = "The ViGEmBus driver is required.
   Install ViGEmBus_1.22.0_x64_x86_arm64.exe from https://github.com/nefarius/ViGEmBus/releases";
 
-/// The first time emulation is switched ON, a key has to arrive within this time
-/// (proving we can still hear the toggle key), or everything goes back to Windows.
-const VERIFY_SECONDS: u64 = 20;
-/// How long switching ON waits for keys and buttons Windows has as held to be released.
-const RELEASE_WAIT: Duration = Duration::from_secs(2);
-/// After a switch, ignore the toggle key briefly (devices re-report held keys).
-const TOGGLE_COOLDOWN: Duration = Duration::from_millis(300);
-
-static LOG: OnceLock<Sender<String>> = OnceLock::new();
+static LOG: OnceLock<Sender<Option<String>>> = OnceLock::new();
 static QUIT: AtomicBool = AtomicBool::new(false);
-static CLEAN: AtomicBool = AtomicBool::new(false);
+/// The main loop's inbox, for the console close handler.
+static MAIN_TX: OnceLock<Sender<Msg>> = OnceLock::new();
+/// Set once the devices are back and everything is cleaned up.
+static CLEAN: Mutex<bool> = Mutex::new(false);
+static CLEANED: Condvar = Condvar::new();
 
 /// Print without ever blocking the caller (a console in selection mode blocks
 /// `println!`, and the input loop must never stall while it owns the keyboard).
 pub fn log(msg: String) {
     match LOG.get() {
         Some(tx) => {
-            let _ = tx.send(msg);
+            let _ = tx.send(Some(msg));
         }
         None => println!("{msg}"),
     }
+}
+
+/// Let the printer thread print everything logged so far, and end it.
+fn finish_log(printer: JoinHandle<()>) {
+    if let Some(tx) = LOG.get() {
+        let _ = tx.send(None);
+    }
+    let _ = printer.join();
 }
 
 fn beep(freq: u32) {
@@ -75,15 +82,15 @@ fn beep(freq: u32) {
 
 unsafe extern "system" fn on_console_ctrl(kind: u32) -> BOOL {
     QUIT.store(true, Ordering::SeqCst);
+    // Wake the main loop, which otherwise sleeps until it has something to do.
+    if let Some(tx) = MAIN_TX.get() {
+        let _ = tx.send(Msg::Quit);
+    }
     if matches!(kind, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
-        // Windows kills us when this returns; give the main thread time to hand
-        // the devices back (the watchdog covers it if this isn't enough).
-        for _ in 0..90 {
-            if CLEAN.load(Ordering::SeqCst) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        // Windows ends the process once this returns: hold it until the devices
+        // are back. (Windows itself only waits a few seconds; if that's not
+        // enough, the watchdog finishes the job.)
+        drop(CLEANED.wait_while(CLEAN.lock().unwrap(), |clean| !*clean));
     }
     1
 }
@@ -130,24 +137,25 @@ fn main() {
         _ => {}
     }
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<Option<String>>();
     let _ = LOG.set(tx);
     let printer = thread::spawn(move || {
-        for msg in rx {
+        while let Ok(Some(msg)) = rx.recv() {
             println!("{msg}");
         }
     });
 
     let result = run(args.get(1).map(PathBuf::from));
-    CLEAN.store(true, Ordering::SeqCst);
+    *CLEAN.lock().unwrap() = true;
+    CLEANED.notify_all();
     if let Err(e) = result {
-        log(format!("\nerror: {e}\n\nPress Enter to exit."));
-        thread::sleep(Duration::from_millis(100));
+        log(format!("\nerror: {e}"));
+        finish_log(printer);
+        println!("\nPress Enter to exit.");
         let _ = std::io::stdin().read_line(&mut String::new());
         std::process::exit(1);
     }
-    thread::sleep(Duration::from_millis(100));
-    drop(printer);
+    finish_log(printer);
 }
 
 fn list_devices() {
@@ -193,7 +201,8 @@ fn restore(extra: &[String]) {
 /// `--probe [instance-id part]`: switch each matching USB keyboard/mouse to
 /// WinUSB, check it can be opened and read for a few seconds, then give it back.
 fn probe(filter: &str) {
-    let mut watchdog = match Watchdog::spawn() {
+    // Gives the device back if this process dies mid-test.
+    let _watchdog = match Watchdog::spawn() {
         Ok(w) => w,
         Err(e) => {
             println!("{e}");
@@ -209,26 +218,39 @@ fn probe(filter: &str) {
     if nodes.is_empty() {
         println!("No matching device (see `ControllerX --list`).");
     }
+    // Windows announces each WinUSB interface of ours that appears.
+    let arrivals = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let watch = {
+        let a = arrivals.clone();
+        usbtake::ArrivalWatch::new(move || {
+            *a.0.lock().unwrap() += 1;
+            a.1.notify_all();
+        })
+    };
     for n in nodes {
-        watchdog.beat();
         println!("[{}] {}\n  {}", kind(&n), n.name, n.instance_id);
         let t = Instant::now();
-        if let Err(e) = usbtake::take(&n.instance_id) {
-            println!("  take failed after {} ms: {e}", t.elapsed().as_millis());
-            continue;
-        }
-        println!("  switched to WinUSB in {} ms", t.elapsed().as_millis());
-        let mut path = None;
-        while path.is_none() && t.elapsed() < Duration::from_secs(8) {
-            path = usbtake::our_interfaces().into_iter().find(|(_, id)| id.eq_ignore_ascii_case(&n.instance_id));
-            if path.is_none() {
-                safety::sleep_ms(50);
+        let original = match usbtake::take(&n.instance_id) {
+            Ok(original) => original,
+            Err(e) => {
+                println!("  take failed after {} ms: {e}", t.elapsed().as_millis());
+                continue;
             }
-        }
-        watchdog.beat();
+        };
+        println!("  switched to WinUSB in {} ms", t.elapsed().as_millis());
+        let path = loop {
+            let seen = *arrivals.0.lock().unwrap();
+            if let Some(path) = usbtake::interface_path(&n.instance_id) {
+                break Some(path);
+            }
+            if watch.is_err() || !usbtake::is_started(&n.instance_id) {
+                break None;
+            }
+            drop(arrivals.1.wait_while(arrivals.0.lock().unwrap(), |count| *count == seen));
+        };
         match path {
-            None => println!("  no WinUSB interface appeared within 8 s"),
-            Some((path, _)) => match UsbHid::open(&path) {
+            None => println!("  it didn't start on WinUSB"),
+            Some(path) => match UsbHid::open(&path) {
                 Err(e) => println!("  open failed after {} ms: {e}", t.elapsed().as_millis()),
                 Ok(dev) => {
                     println!(
@@ -242,14 +264,13 @@ fn probe(filter: &str) {
                     let (mut reports, mut shown) = (0u32, 0);
                     let mut gaps: Vec<f64> = Vec::new();
                     let mut last: Option<Instant> = None;
-                    let end = Instant::now() + Duration::from_secs(4);
-                    // Stop after 4 s even if the device sends nothing.
-                    let stop = Arc::new(AtomicBool::new(false));
+                    // Read for 4 s - that's the sample this test measures.
+                    let stop = Arc::new(winusb::Stop::new());
                     {
                         let stop = stop.clone();
                         thread::spawn(move || {
                             thread::sleep(Duration::from_secs(4));
-                            stop.store(true, Ordering::SeqCst);
+                            stop.set();
                         });
                     }
                     let r = dev.read_loop(&stop, |report| {
@@ -266,7 +287,7 @@ fn probe(filter: &str) {
                                 shown += 1;
                             }
                         }
-                        now < end
+                        true
                     });
                     if let Err(e) = r {
                         println!("  read error {e}");
@@ -285,9 +306,9 @@ fn probe(filter: &str) {
                 }
             },
         }
-        watchdog.beat();
-        match usbtake::give_back(&n.instance_id) {
-            Ok(b) => println!("  given back ({b:?}) after {} ms total", t.elapsed().as_millis()),
+        let back = Instant::now();
+        match usbtake::give_back_to(&n.instance_id, original.as_ref()) {
+            Ok(b) => println!("  given back ({b:?}) in {} ms", back.elapsed().as_millis()),
             Err(e) => println!("  GIVE BACK FAILED: {e}  - run `ControllerX --restore`"),
         }
     }
@@ -353,28 +374,22 @@ fn run(config_path: Option<PathBuf>) -> Result<(), String> {
     }
 
     let (tx, rx) = mpsc::channel();
+    let _ = MAIN_TX.set(tx.clone());
     hook::start(tx.clone(), settings.toggle);
+    let switcher = Switcher::start(settings.clone(), tx, shared.clone());
     let mut app = App {
         settings: settings.clone(),
         shared: shared.clone(),
-        tx,
         rx,
-        watchdog,
-        last_beat: Instant::now(),
-        devices: Vec::new(),
-        taken: Vec::new(),
-        open_failures: HashSet::new(),
+        _watchdog: watchdog,
+        switcher,
         enabled: false,
-        switching: false,
         quit: false,
         usb_keys: HashSet::new(),
         native_keys: HashSet::new(),
         windows_held: HashSet::new(),
-        toggle_armed: false,
-        toggle_ready_at: Instant::now(),
+        toggle_down: false,
         pending: None,
-        verified: false,
-        verify_deadline: None,
     };
 
     app.intro();
@@ -383,12 +398,13 @@ fn run(config_path: Option<PathBuf>) -> Result<(), String> {
     }
     app.main_loop();
 
-    // Always: stop reading, give everything back, clean up.
+    // Always: give everything back, clean up.
     if app.enabled {
         app.turn_off("Exiting");
     }
+    app.switcher.stop();
     hook::set_swallow(false, &HashSet::new());
-    shared.lock().unwrap().quit = true;
+    shared.lock().unwrap().set_quit();
     let _ = pad_thread.join();
     let mut all_back = true;
     for (id, r) in usbtake::give_back_all() {
@@ -409,13 +425,16 @@ pub(crate) enum Msg {
     Input(Vec<Event>),
     /// A key from a keyboard Windows owns, seen through the hook.
     NativeKey(u16, bool),
-    Lost(String),
-}
-
-struct Reader {
-    instance_id: String,
-    stop: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
+    /// The switcher took a keyboard away from Windows.
+    KeyboardTaken,
+    /// Switching ON couldn't take any of the USB devices.
+    NothingTaken,
+    /// The input desktop changed (lock screen, UAC, Ctrl+Alt+Del screen, or back).
+    DesktopSwitched,
+    /// Every mouse button Windows had as held is up now.
+    MouseButtonsUp,
+    /// The console window is closing (or Ctrl+C).
+    Quit,
 }
 
 #[derive(Clone, Copy)]
@@ -427,46 +446,25 @@ enum Pending {
 struct App {
     settings: Arc<config::Settings>,
     shared: Arc<Mutex<Shared>>,
-    tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    watchdog: Watchdog,
-    last_beat: Instant,
-    devices: Vec<Reader>,
-    /// Instance IDs of nodes we've switched to WinUSB.
-    taken: Vec<String>,
-    open_failures: HashSet<String>,
+    /// Gives the devices back if this process dies; it just waits for us to exit.
+    _watchdog: Watchdog,
+    /// Moves the USB devices between Windows and us in the background.
+    switcher: Switcher,
     enabled: bool,
-    /// A switch is in progress; the toggle key is ignored.
-    switching: bool,
     quit: bool,
     /// Keys held on keyboards we read over WinUSB.
     usb_keys: HashSet<u16>,
     /// Keys held on keyboards Windows owns (seen through the hook).
     native_keys: HashSet<u16>,
-    /// While switching ON: keys Windows saw go down and hasn't seen go up yet.
+    /// While ON: keys Windows saw go down (before ON) and hasn't seen go up yet.
     windows_held: HashSet<u16>,
-    /// The toggle key went down; switching happens when it comes back up.
-    toggle_armed: bool,
-    toggle_ready_at: Instant,
+    /// The toggle key is down. It switches once per press, when it goes down.
+    toggle_down: bool,
     pending: Option<Pending>,
-    /// A key has been read while ON at least once this session.
-    verified: bool,
-    verify_deadline: Option<Instant>,
 }
 
 impl App {
-    fn beat(&mut self) {
-        if self.last_beat.elapsed() >= Duration::from_millis(500) {
-            self.watchdog.beat();
-            self.last_beat = Instant::now();
-        }
-    }
-
-    fn beat_now(&mut self) {
-        self.watchdog.beat();
-        self.last_beat = Instant::now();
-    }
-
     fn quitting(&self) -> bool {
         self.quit || QUIT.load(Ordering::SeqCst)
     }
@@ -520,260 +518,59 @@ impl App {
         ));
     }
 
+    /// Sleeps until a message arrives: a key, a device change, a desktop switch.
     fn main_loop(&mut self) {
-        let mut last_desktop_check = Instant::now();
-        let mut last_scan = Instant::now();
-        let mut bad = 0u32;
-
         while !self.quitting() {
-            if let Ok(msg) = self.rx.recv_timeout(Duration::from_millis(50)) {
-                self.on_msg(msg);
-            }
-            self.beat();
-
+            let Ok(msg) = self.rx.recv() else { break };
+            self.on_msg(msg);
             match self.pending.take() {
-                Some(Pending::Toggle) if self.enabled => self.turn_off("Switched OFF"),
+                Some(Pending::Toggle) if self.enabled => self.turn_off("keyboard & mouse go back to Windows"),
                 Some(Pending::Toggle) => self.turn_on(),
                 Some(Pending::Off(why)) if self.enabled => self.turn_off(why),
                 _ => {}
             }
-            if !self.enabled {
-                bad = 0;
-                continue;
-            }
-
-            if self.verify_deadline.is_some_and(|d| Instant::now() >= d) {
-                self.turn_off("No key was read - switched OFF to be safe");
-                continue;
-            }
-
-            // Lock screen / UAC / Ctrl+Alt+Del screen: our hook doesn't run there and
-            // taken devices can't reach it, so give everything back.
-            if last_desktop_check.elapsed() >= Duration::from_millis(250) {
-                last_desktop_check = Instant::now();
-                bad = if safety::on_default_desktop() { 0 } else { bad + 1 };
-                if bad >= 3 {
-                    self.turn_off("Secure screen (lock / UAC / Ctrl+Alt+Del) - switched OFF");
-                    continue;
-                }
-            }
-
-            // Pick up replugged devices.
-            if last_scan.elapsed() >= Duration::from_secs(1) {
-                last_scan = Instant::now();
-                if self.devices.len() < self.taken.len() {
-                    self.open_new();
-                }
-            }
         }
     }
 
+    /// Instant: the controller is on as soon as this returns, with keys coming
+    /// through the hook. The switcher takes the USB devices in the background;
+    /// the mouse joins as soon as Windows has handed it over.
     fn turn_on(&mut self) {
         if !safety::on_default_desktop() {
             return;
         }
-        self.switching = true;
-        log("Switching ON...".into());
-
         // From here on, keys from keyboards Windows still owns go to us, not to
         // Windows. Keys Windows already saw go down still get their release.
         self.windows_held = self.native_keys.iter().copied().filter(|&u| u != self.settings.toggle).collect();
         hook::set_swallow(true, &self.windows_held);
-
-        // Let Windows see everything released before the devices disappear.
-        let deadline = Instant::now() + RELEASE_WAIT;
-        let mut told = false;
-        while (!self.windows_held.is_empty() || !inject::mouse_buttons_down().is_empty()) && Instant::now() < deadline {
-            if !told && deadline - Instant::now() < RELEASE_WAIT - Duration::from_millis(400) {
-                log("  (waiting for keys / mouse buttons to be released)".into());
-                told = true;
-            }
-            if let Ok(msg) = self.rx.recv_timeout(Duration::from_millis(10)) {
-                self.on_msg(msg);
-            }
-            self.beat();
+        self.switcher.set_windows_held(!self.windows_held.is_empty());
+        // Same for mouse buttons: the mouse waits until Windows has seen them go up.
+        if hook::mouse_buttons_down() {
+            self.switcher.set_mouse_held(true);
+            hook::watch_mouse_buttons();
         }
-
-        // Take the USB devices.
-        let nodes = self.nodes();
-        let wanted = nodes.iter().filter(|(_, skip)| !skip).count();
-        for (n, _) in nodes.iter().filter(|(_, skip)| !skip) {
-            self.beat_now();
-            if n.ours {
-                self.taken.push(n.instance_id.clone());
-                continue;
-            }
-            log(format!("  taking [{}] {}", kind(n), n.name));
-            match usbtake::take(&n.instance_id) {
-                Ok(()) => self.taken.push(n.instance_id.clone()),
-                Err(usbtake::TakeError::InUse) => {
-                    log("    another program uses it (RGB / vendor software) - left alone, and skipped from now on".into())
-                }
-                Err(e) => log(format!("    could not take it: {e}")),
-            }
-        }
-        self.open_taken(Duration::from_secs(4));
-        self.beat_now();
-
-        // Anything Windows still has as held would stay stuck: release it.
-        for u in std::mem::take(&mut self.windows_held) {
-            inject::key_up(u);
-        }
-        for b in inject::mouse_buttons_down() {
-            inject::mouse_up(b);
-        }
-        hook::set_swallow(true, &HashSet::new());
-        // Keys seen through the hook may have been on a keyboard that's gone now;
-        // keys still held on the others come back through their key repeat.
-        self.native_keys.clear();
-
-        if wanted > 0 && self.taken.is_empty() {
-            log("Could not take any USB device - staying OFF.".into());
-            hook::set_swallow(false, &HashSet::new());
-            self.finish_switch();
-            return;
-        }
-
-        {
-            let mut sh = self.shared.lock().unwrap();
-            sh.reset();
-            sh.enabled = true;
-        }
+        self.shared.lock().unwrap().set_enabled(true);
         self.enabled = true;
-        if !self.verified {
-            self.verify_deadline = Some(Instant::now() + Duration::from_secs(VERIFY_SECONDS));
-        }
+        self.switcher.set_on(true);
         if self.settings.beep {
             beep(1100);
         }
-        log(format!(
-            "[ON ] controller active - games and apps can't see the keyboard & mouse.   {} = OFF",
-            Input::Key(self.settings.toggle)
-        ));
-        if self.verify_deadline.is_some() {
-            log(format!("      Press any key within {VERIFY_SECONDS} s to show it's being read, or it switches back OFF."));
-        }
-        self.finish_switch();
+        log(format!("[ON ] controller active   {} = OFF", Input::Key(self.settings.toggle)));
     }
 
+    /// Instant for the controller and for keyboards Windows owns; the switcher
+    /// gives the USB devices back in the background.
     fn turn_off(&mut self, why: &str) {
-        self.switching = true;
-        {
-            let mut sh = self.shared.lock().unwrap();
-            sh.reset();
-            sh.enabled = false;
-        }
+        self.shared.lock().unwrap().set_enabled(false);
         self.enabled = false;
-        self.verify_deadline = None;
         hook::set_swallow(false, &HashSet::new());
-        log(format!("{why} - giving keyboard & mouse back to Windows..."));
-
-        self.stop_readers();
-        let mut failed = false;
-        for id in std::mem::take(&mut self.taken) {
-            self.beat_now();
-            match usbtake::give_back(&id) {
-                Ok(usbtake::Back::Done) => {}
-                Ok(usbtake::Back::AfterRestart) => {
-                    log(format!("  {id}: another program has it open - Windows finishes giving it back at the next restart"))
-                }
-                Err(e) => {
-                    log(format!("  {id}: {e}"));
-                    failed = true;
-                }
-            }
-        }
-        self.beat_now();
-        // Let Windows finish setting them up again (skipped when exiting: Windows may
-        // only give us a few seconds before closing the window).
-        if !self.quitting() {
-            usbtake::wait_installs(5000);
-        }
-        self.usb_keys.clear();
-        self.open_failures.clear();
-
+        self.windows_held.clear();
+        self.switcher.set_windows_held(false);
+        self.switcher.set_on(false);
         if self.settings.beep {
             beep(550);
         }
-        if failed {
-            log("[OFF] some devices could not be given back - run `ControllerX --restore`, or replug them".into());
-        } else {
-            log("[OFF] keyboard & mouse belong to Windows".into());
-        }
-        self.finish_switch();
-    }
-
-    fn finish_switch(&mut self) {
-        self.switching = false;
-        self.toggle_armed = false;
-        self.pending = None;
-        self.toggle_ready_at = Instant::now() + TOGGLE_COOLDOWN;
-        self.beat_now();
-    }
-
-    /// Wait for the taken nodes' WinUSB interfaces to show up, then open them.
-    /// Anything that still can't be read is given straight back - a device must
-    /// never sit on WinUSB with nobody reading it.
-    fn open_taken(&mut self, wait: Duration) {
-        let deadline = Instant::now() + wait;
-        loop {
-            self.open_new();
-            let open: HashSet<&str> = self.devices.iter().map(|d| d.instance_id.as_str()).collect();
-            if self.taken.iter().all(|id| open.contains(id.as_str())) || Instant::now() >= deadline {
-                break;
-            }
-            self.beat();
-            safety::sleep_ms(100);
-        }
-        let open: HashSet<String> = self.devices.iter().map(|d| d.instance_id.clone()).collect();
-        let (ok, unread): (Vec<String>, Vec<String>) = std::mem::take(&mut self.taken).into_iter().partition(|id| open.contains(id));
-        self.taken = ok;
-        for id in &unread {
-            log(format!("  could not read {id} - giving it back to Windows"));
-            self.beat_now();
-            let _ = usbtake::give_back(id);
-        }
-    }
-
-    fn open_new(&mut self) {
-        for (path, id) in usbtake::our_interfaces() {
-            if self.devices.iter().any(|d| d.instance_id == id) {
-                continue;
-            }
-            match UsbHid::open(&path) {
-                Ok(dev) => {
-                    self.open_failures.remove(&id);
-                    let what = match (dev.desc.has_keyboard(), dev.desc.has_mouse()) {
-                        (true, true) => "keyboard + mouse",
-                        (true, false) => "keyboard",
-                        (false, true) => "mouse",
-                        _ => "other",
-                    };
-                    log(format!("  reading [{what}] {id}"));
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let thread = spawn_reader(dev, id.clone(), stop.clone(), self.tx.clone(), self.shared.clone());
-                    self.devices.push(Reader { instance_id: id, stop, thread });
-                }
-                Err(e) => {
-                    if self.open_failures.insert(id.clone()) {
-                        log(format!("  cannot open {id}: {e}"));
-                    }
-                }
-            }
-        }
-    }
-
-    fn stop_readers(&mut self) {
-        for d in &self.devices {
-            d.stop.store(true, Ordering::SeqCst);
-        }
-        for d in self.devices.drain(..) {
-            let _ = d.thread.join();
-        }
-        // Process the release events the readers sent on their way out.
-        while let Ok(msg) = self.rx.try_recv() {
-            self.on_msg(msg);
-        }
+        log(format!("[OFF] {why}"));
     }
 
     fn on_msg(&mut self, msg: Msg) {
@@ -784,13 +581,25 @@ impl App {
                 }
             }
             Msg::NativeKey(u, down) => self.on_key(u, down, false),
-            Msg::Lost(id) => {
-                log(format!("Device disconnected: {id}"));
-                if let Some(i) = self.devices.iter().position(|d| d.instance_id == id) {
-                    let d = self.devices.remove(i);
-                    let _ = d.thread.join();
+            Msg::KeyboardTaken => {
+                // Keys seen through the hook may have been on that keyboard; keys
+                // still held on the others come back through their key repeat.
+                self.native_keys.clear();
+            }
+            Msg::NothingTaken => {
+                if self.enabled {
+                    self.pending = Some(Pending::Off("Could not take any USB device - switched OFF"));
                 }
             }
+            // Lock screen / UAC / Ctrl+Alt+Del screen: our hook doesn't run there and
+            // taken devices can't reach it, so give everything back.
+            Msg::DesktopSwitched => {
+                if self.enabled && !safety::on_default_desktop() {
+                    self.pending = Some(Pending::Off("Secure screen (lock / UAC / Ctrl+Alt+Del) - switched OFF"));
+                }
+            }
+            Msg::MouseButtonsUp => self.switcher.set_mouse_held(false),
+            Msg::Quit => self.quit = true,
         }
     }
 
@@ -813,14 +622,8 @@ impl App {
             keys.remove(&u);
             false
         };
-        if !usb && !down {
-            self.windows_held.remove(&u);
-        }
-
-        if fresh && self.enabled && self.verify_deadline.is_some() {
-            self.verified = true;
-            self.verify_deadline = None;
-            log("      Keyboard confirmed.".into());
+        if !usb && !down && self.windows_held.remove(&u) && self.windows_held.is_empty() {
+            self.switcher.set_windows_held(false);
         }
 
         let held = |k: u16| self.usb_keys.contains(&k) || self.native_keys.contains(&k);
@@ -833,19 +636,21 @@ impl App {
         }
         // Windows never sees Ctrl+Alt+Del from a taken keyboard; make it hand everything back.
         if fresh && usb && ctrl && alt && (u == usage::DELETE || u == usage::KP_DECIMAL) {
-            self.pending = Some(Pending::Off("Ctrl+Alt+Del"));
+            self.pending = Some(Pending::Off("Ctrl+Alt+Del - switched OFF"));
             return;
         }
 
         if u == self.settings.toggle {
-            // Switch on release: by then the key is up everywhere, so it can't
-            // re-trigger when the keyboard changes hands.
-            if down {
-                if fresh && !self.switching && Instant::now() >= self.toggle_ready_at {
-                    self.toggle_armed = true;
-                }
-            } else if std::mem::take(&mut self.toggle_armed) && !self.switching {
+            // Switch the moment it's pressed, once per press (key repeat and the
+            // same key showing up on another keyboard don't count). Keyboards
+            // never change hands while it's down, so its release always arrives.
+            if down && !self.toggle_down {
+                self.toggle_down = true;
                 self.pending = Some(Pending::Toggle);
+                self.switcher.set_toggle_held(true);
+            } else if !down && self.toggle_down {
+                self.toggle_down = false;
+                self.switcher.set_toggle_held(false);
             }
             return; // never reaches Windows or the controller
         }
@@ -854,41 +659,4 @@ impl App {
             self.shared.lock().unwrap().set_input(Input::Key(u), down);
         }
     }
-}
-
-fn spawn_reader(
-    dev: UsbHid,
-    id: String,
-    stop: Arc<AtomicBool>,
-    tx: Sender<Msg>,
-    shared: Arc<Mutex<Shared>>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        // Stay on time even while a game keeps every core busy.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-        let mut dec = Decoder::default();
-        let mut events = Vec::new();
-        // Mouse input goes straight to the controller thread; keys go through
-        // the main loop (toggle, quit keys, ...).
-        let dispatch = |events: &mut Vec<Event>| -> bool {
-            if events.iter().any(Event::is_mouse) {
-                let mut sh = shared.lock().unwrap();
-                for e in events.iter().filter(|e| e.is_mouse()) {
-                    sh.mouse(e);
-                }
-            }
-            events.retain(|e| !e.is_mouse());
-            events.is_empty() || tx.send(Msg::Input(std::mem::take(events))).is_ok()
-        };
-        let result = dev.read_loop(&stop, |report| {
-            dec.decode(&dev.desc, report, &mut events);
-            dispatch(&mut events)
-        });
-        // Don't leave anything held.
-        dec.release_all(&mut events);
-        dispatch(&mut events);
-        if result.is_err() {
-            let _ = tx.send(Msg::Lost(id));
-        }
-    })
 }

@@ -6,8 +6,8 @@
 //! While on WinUSB, Windows has no keyboard/mouse for that device at all, so no
 //! game or application can see it (no Raw Input, no hooks, no HID, nothing).
 //!
-//! Giving back installs Windows' best driver for the device again (its HID
-//! driver), in place.
+//! Giving back installs the driver the device had before (its HID driver) again,
+//! in place - or Windows' best driver for it, if that isn't known.
 //!
 //! Every device is written to a journal in %ProgramData%\ControllerX before
 //! it's touched, and only removed from it once it's back, so the watchdog, the
@@ -316,44 +316,73 @@ impl std::fmt::Display for TakeError {
 }
 
 /// Move a USB node onto Windows' WinUSB driver. Needs admin.
-pub fn take(instance_id: &str) -> Result<(), TakeError> {
+///
+/// Returns the driver it had, so giving it back can put exactly that one back.
+pub fn take(instance_id: &str) -> Result<Option<Driver>, TakeError> {
     journal_add(instance_id)
         .map_err(|e| TakeError::Failed(format!("cannot write {}: {e}", state_dir().join(JOURNAL).display())))?;
+    let original = current_driver(instance_id);
     let r = take_inner(instance_id);
     if r.is_err() {
         // Never leave a half-switched device behind.
-        let _ = give_back(instance_id);
+        let _ = give_back_to(instance_id, original.as_ref());
     }
     if matches!(r, Err(TakeError::InUse)) {
         remember_in_use(instance_id);
     }
-    r
+    r.map(|()| original)
 }
 
 fn take_inner(instance_id: &str) -> Result<(), TakeError> {
     use TakeError::Failed;
-    // 1. Null driver first, so the node drops its HID class and accepts winusb.inf.
+    // 1. Install winusb.inf's "WinUsb Device" entry, selected explicitly. It's
+    //    only offered to nodes in WinUSB's setup class, so the node is moved to
+    //    that class first; that just updates the registry, and the device keeps
+    //    running on its HID driver until the install switches it over in one go.
     //    If a program holds the device open, Windows refuses to stop it and only
     //    schedules the change for the next restart: undo that and leave it alone.
-    {
-        let (set, dev) = DevSet::open(instance_id).map_err(Failed)?;
-        let mut reboot = 0;
-        if unsafe { DiInstallDevice(null_mut(), set.0, &dev, null(), DIIDFLAG_INSTALLNULLDRIVER, &mut reboot) } == 0 {
-            return Err(Failed(format!("cannot detach the HID driver: {}", last_error())));
-        }
-        if reboot != 0 {
-            return Err(TakeError::InUse);
+    match set_class(instance_id, USBDEVICE_CLASS).map_err(Failed).and_then(|()| install_winusb(instance_id)) {
+        Ok(()) => {}
+        Err(TakeError::InUse) => return Err(TakeError::InUse),
+        // The slower way: the null driver first (one more device restart), which
+        // also makes the node accept winusb.inf.
+        Err(_) => {
+            null_driver(instance_id)?;
+            install_winusb(instance_id)?;
         }
     }
 
-    // 2. winusb.inf's "WinUsb Device" entry, selected explicitly.
-    install_winusb(instance_id)?;
-
-    // 3. Tell WinUSB which device interface to create (it doubles as our marker).
+    // 2. Tell WinUSB which device interface to create (it doubles as our marker).
     //    Windows resets the device's configuration while it installs a driver, so
     //    this must come after the install, followed by a restart so WinUSB reads it.
     write_marker(instance_id).map_err(Failed)?;
     restart_device(instance_id).map_err(Failed)
+}
+
+/// Setup class of WinUSB devices (winusb.inf), as the registry stores it.
+const USBDEVICE_CLASS: &str = "{88BAE032-5A81-49F0-BC3D-A4FF138216D6}";
+
+fn set_class(instance_id: &str, class: &str) -> Result<(), String> {
+    let (set, mut dev) = DevSet::open(instance_id)?;
+    let v = wide(class);
+    if unsafe { SetupDiSetDeviceRegistryPropertyW(set.0, &mut dev, SPDRP_CLASSGUID, v.as_ptr().cast(), (v.len() * 2) as u32) }
+        == 0
+    {
+        return Err(format!("cannot change the device's setup class: {}", last_error()));
+    }
+    Ok(())
+}
+
+fn null_driver(instance_id: &str) -> Result<(), TakeError> {
+    let (set, dev) = DevSet::open(instance_id).map_err(TakeError::Failed)?;
+    let mut reboot = 0;
+    if unsafe { DiInstallDevice(null_mut(), set.0, &dev, null(), DIIDFLAG_INSTALLNULLDRIVER, &mut reboot) } == 0 {
+        return Err(TakeError::Failed(format!("cannot detach the HID driver: {}", last_error())));
+    }
+    if reboot != 0 {
+        return Err(TakeError::InUse);
+    }
+    Ok(())
 }
 
 fn write_marker(instance_id: &str) -> Result<(), String> {
@@ -452,7 +481,7 @@ fn install_winusb(instance_id: &str) -> Result<(), TakeError> {
                 return Err(Failed(format!("installing WinUSB failed: {}", last_error())));
             }
             if reboot != 0 {
-                return Err(Failed("Windows wants a restart to switch this device".into()));
+                return Err(TakeError::InUse);
             }
             Ok(())
         })();
@@ -462,10 +491,15 @@ fn install_winusb(instance_id: &str) -> Result<(), TakeError> {
 }
 
 fn driver_hardware_id(set: &DevSet, dev: &SP_DEVINFO_DATA, drv: &SP_DRVINFO_DATA_V2_W) -> String {
+    driver_detail(set, dev, drv).map(|(_, hw)| hw).unwrap_or_default()
+}
+
+/// (install section, hardware ID) of a driver in a driver list.
+fn driver_detail(set: &DevSet, dev: &SP_DEVINFO_DATA, drv: &SP_DRVINFO_DATA_V2_W) -> Option<(String, String)> {
     let mut need = 0u32;
     unsafe { SetupDiGetDriverInfoDetailW(set.0, dev, drv, null_mut(), 0, &mut need) };
     if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || need == 0 {
-        return String::new();
+        return None;
     }
     let header = size_of::<SP_DRVINFO_DETAIL_DATA_W>();
     let mut buf = vec![0u64; (need as usize).max(header).div_ceil(8)];
@@ -473,18 +507,46 @@ fn driver_hardware_id(set: &DevSet, dev: &SP_DEVINFO_DATA, drv: &SP_DRVINFO_DATA
     unsafe {
         (*detail).cbSize = header as u32;
         if SetupDiGetDriverInfoDetailW(set.0, dev, drv, detail, (buf.len() * 8) as u32, null_mut()) == 0 {
-            return String::new();
+            return None;
         }
         let off = std::mem::offset_of!(SP_DRVINFO_DETAIL_DATA_W, HardwareID);
         let p = (detail as *const u8).add(off) as *const u16;
         let max = (buf.len() * 8 - off) / 2;
-        from_wide(std::slice::from_raw_parts(p, max))
+        Some((from_wide(&(*detail).SectionName), from_wide(std::slice::from_raw_parts(p, max))))
     }
 }
 
 // ---------------------------------------------------------------------------
 // Giving back
 // ---------------------------------------------------------------------------
+
+/// A node's driver, as Windows recorded it when it installed it.
+#[derive(Clone, Debug)]
+pub struct Driver {
+    /// INF file name in %SystemRoot%\INF, e.g. "input.inf".
+    inf: String,
+    /// Install section actually used, e.g. "HID_Inst.NT".
+    section: String,
+}
+
+/// The driver a node is on now.
+fn current_driver(instance_id: &str) -> Option<Driver> {
+    let (set, dev) = DevSet::open(instance_id).ok()?;
+    let key = unsafe { SetupDiOpenDevRegKey(set.0, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_QUERY_VALUE) };
+    if key == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let read = |name: &str| -> Option<String> {
+        let mut buf = [0u16; 512];
+        let mut len = (buf.len() * 2) as u32;
+        let n = wide(name);
+        let r = unsafe { RegQueryValueExW(key, n.as_ptr(), null(), null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+        (r == 0).then(|| from_wide(&buf[..(len as usize / 2).min(buf.len())])).filter(|s| !s.is_empty())
+    };
+    let driver = read("InfPath").zip(read("InfSection")).map(|(inf, section)| Driver { inf, section });
+    unsafe { RegCloseKey(key) };
+    driver
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Back {
@@ -503,14 +565,19 @@ fn is_winusb(service: &Option<String>) -> bool {
 }
 
 /// Give one node back to Windows' own driver.
-///
-/// Windows' best driver for the device (the HID driver it had before) is
-/// installed in place. That never deletes the device and never forces it away
-/// from a program that has it open. Only a node still stuck on WinUSB - which
-/// nothing but us can hold - falls back to uninstall + re-detect.
 pub fn give_back(instance_id: &str) -> Result<Back, String> {
-    let service = match DevSet::open(instance_id) {
-        Ok((set, dev)) => service_of(&set, &dev),
+    give_back_to(instance_id, None)
+}
+
+/// Give one node back to Windows' own driver: `original` (the driver it had
+/// before it was taken) if known, otherwise Windows' best driver for it.
+///
+/// The driver is installed in place. That never deletes the device and never
+/// forces it away from a program that has it open. Only a node still stuck on
+/// WinUSB - which nothing but us can hold - falls back to uninstall + re-detect.
+pub fn give_back_to(instance_id: &str, original: Option<&Driver>) -> Result<Back, String> {
+    let (service, class) = match DevSet::open(instance_id) {
+        Ok((set, dev)) => (service_of(&set, &dev), set.string_prop(&dev, SPDRP_CLASSGUID)),
         // The device doesn't exist any more: nothing to give back.
         Err(_) if !device_exists(instance_id) => {
             journal_remove(instance_id);
@@ -518,13 +585,20 @@ pub fn give_back(instance_id: &str) -> Result<Back, String> {
         }
         Err(e) => return Err(e),
     };
-    let r = if service.is_some() && !is_winusb(&service) {
+    // A node taking was interrupted on can still be in WinUSB's setup class.
+    let usb_class = class.is_some_and(|c| c.eq_ignore_ascii_case(USBDEVICE_CLASS));
+    let r = if service.is_some() && !is_winusb(&service) && !usb_class {
         Ok(Back::Done) // already on a normal driver
     } else {
-        let installed = install_best(instance_id).and_then(|b| {
+        let off_winusb = |b: Back| {
             let (set, dev) = DevSet::open(instance_id)?;
             if is_winusb(&service_of(&set, &dev)) { Err("it is still on WinUSB".to_string()) } else { Ok(b) }
-        });
+        };
+        let installed = original
+            .ok_or_else(String::new)
+            .and_then(|d| install_driver(instance_id, d))
+            .and_then(off_winusb)
+            .or_else(|_| install_best(instance_id).and_then(off_winusb));
         match installed {
             Err(_) if is_winusb(&service) => uninstall_and_redetect(instance_id).map(|()| Back::Done),
             other => other,
@@ -535,6 +609,64 @@ pub fn give_back(instance_id: &str) -> Result<Back, String> {
         journal_remove(instance_id);
     }
     r
+}
+
+/// Install exactly `driver` on the node: only its INF is read, so there's no
+/// search through every driver on the system (that alone takes Windows ~0.6 s).
+fn install_driver(instance_id: &str, driver: &Driver) -> Result<Back, String> {
+    let (set, mut dev) = DevSet::open(instance_id)?;
+    unsafe {
+        let mut params: SP_DEVINSTALL_PARAMS_W = zeroed();
+        params.cbSize = size_of::<SP_DEVINSTALL_PARAMS_W>() as u32;
+        if SetupDiGetDeviceInstallParamsW(set.0, &dev, &mut params) == 0 {
+            return Err(format!("SetupDiGetDeviceInstallParams: {}", last_error()));
+        }
+        params.Flags |= DI_ENUMSINGLEINF;
+        params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let inf: Vec<u16> = format!("{windir}\\INF\\{}", driver.inf).encode_utf16().collect();
+        if inf.len() >= params.DriverPath.len() {
+            return Err("INF path too long".into());
+        }
+        params.DriverPath[..inf.len()].copy_from_slice(&inf);
+        if SetupDiSetDeviceInstallParamsW(set.0, &dev, &params) == 0 {
+            return Err(format!("SetupDiSetDeviceInstallParams: {}", last_error()));
+        }
+        if SetupDiBuildDriverInfoList(set.0, &mut dev, SPDIT_COMPATDRIVER) == 0 {
+            return Err(format!("cannot read {}: {}", driver.inf, last_error()));
+        }
+        let result = (|| {
+            for i in 0.. {
+                let mut drv: SP_DRVINFO_DATA_V2_W = zeroed();
+                drv.cbSize = size_of::<SP_DRVINFO_DATA_V2_W>() as u32;
+                if SetupDiEnumDriverInfoW(set.0, &dev, SPDIT_COMPATDRIVER, i, &mut drv) == 0 {
+                    break;
+                }
+                let Some((section, _)) = driver_detail(&set, &dev, &drv) else { continue };
+                if !section_matches(&driver.section, &section) {
+                    continue;
+                }
+                if SetupDiSetSelectedDriverW(set.0, &mut dev, &mut drv) == 0 {
+                    return Err(format!("SetupDiSetSelectedDriver: {}", last_error()));
+                }
+                let mut reboot = 0;
+                if DiInstallDevice(null_mut(), set.0, &dev, &drv, DIIDFLAG_NOFINISHINSTALLUI, &mut reboot) == 0 {
+                    return Err(format!("reinstalling Windows' driver failed: {}", last_error()));
+                }
+                return Ok(if reboot != 0 { Back::AfterRestart } else { Back::Done });
+            }
+            Err(format!("{} [{}] doesn't fit the device any more", driver.inf, driver.section))
+        })();
+        SetupDiDestroyDriverInfoList(set.0, &dev, SPDIT_COMPATDRIVER);
+        result
+    }
+}
+
+/// Does the install section Windows recorded ("HID_Inst.NT", with the platform
+/// decoration it picked) belong to the INF entry `entry` ("HID_Inst")?
+fn section_matches(recorded: &str, entry: &str) -> bool {
+    let (r, e) = (recorded.to_ascii_lowercase(), entry.to_ascii_lowercase());
+    !e.is_empty() && (r == e || r.strip_prefix(&e).is_some_and(|rest| rest.starts_with('.')))
 }
 
 fn device_exists(instance_id: &str) -> bool {
@@ -582,9 +714,9 @@ fn clear_marker(instance_id: &str) {
     }
 }
 
-/// Wait (up to `ms`) until Windows has finished setting devices up again.
-pub fn wait_installs(ms: u32) {
-    unsafe { CMP_WaitNoPendingInstallEvents(ms) };
+/// Wait until Windows has finished setting devices up (its install queue is empty).
+pub fn wait_installs() {
+    unsafe { CMP_WaitNoPendingInstallEvents(windows_sys::Win32::System::Threading::INFINITE) };
 }
 
 /// Every node we may hold: in the journal, or carrying our marker (present or not).
@@ -639,6 +771,80 @@ pub fn rescan() {
     }
 }
 
+/// The WinUSB interface path of a taken node, if it's there right now.
+pub fn interface_path(instance_id: &str) -> Option<String> {
+    our_interfaces().into_iter().find(|(_, id)| id.eq_ignore_ascii_case(instance_id)).map(|(path, _)| path)
+}
+
+/// Is the node running (on whatever driver it has)?
+pub fn is_started(instance_id: &str) -> bool {
+    let mut devinst = 0u32;
+    let id = wide(instance_id);
+    let (mut status, mut problem) = (0u32, 0u32);
+    unsafe {
+        CM_Locate_DevNodeW(&mut devinst, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+            && CM_Get_DevNode_Status(&mut status, &mut problem, devinst, 0) == CR_SUCCESS
+            && status & DN_STARTED != 0
+    }
+}
+
+type ArrivalFn = Box<dyn Fn() + Send + Sync>;
+
+/// Calls a function whenever one of our WinUSB interfaces appears - a device
+/// was just taken, or a taken device was plugged back in. Windows sends the
+/// notification; nothing is polled. Stops when dropped.
+pub struct ArrivalWatch {
+    handle: HCMNOTIFICATION,
+    callback: *mut ArrivalFn,
+}
+
+// The callback is Send + Sync; the handle is only used to unregister.
+unsafe impl Send for ArrivalWatch {}
+
+impl ArrivalWatch {
+    pub fn new(on_arrival: impl Fn() + Send + Sync + 'static) -> Result<ArrivalWatch, String> {
+        let callback: *mut ArrivalFn = Box::into_raw(Box::new(Box::new(on_arrival)));
+        let filter = CM_NOTIFY_FILTER {
+            cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
+            Flags: 0,
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            Reserved: 0,
+            u: CM_NOTIFY_FILTER_0 { DeviceInterface: CM_NOTIFY_FILTER_0_2 { ClassGuid: IFACE_GUID } },
+        };
+        let mut handle: HCMNOTIFICATION = null_mut();
+        let r = unsafe { CM_Register_Notification(&filter, callback as *const _, Some(on_notify), &mut handle) };
+        if r != CR_SUCCESS {
+            drop(unsafe { Box::from_raw(callback) });
+            return Err(format!("CM_Register_Notification failed ({r})"));
+        }
+        Ok(ArrivalWatch { handle, callback })
+    }
+}
+
+unsafe extern "system" fn on_notify(
+    _: HCMNOTIFICATION,
+    context: *const core::ffi::c_void,
+    action: CM_NOTIFY_ACTION,
+    _: *const CM_NOTIFY_EVENT_DATA,
+    _: u32,
+) -> u32 {
+    if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL {
+        let f = unsafe { &*(context as *const ArrivalFn) };
+        f();
+    }
+    0
+}
+
+impl Drop for ArrivalWatch {
+    fn drop(&mut self) {
+        unsafe {
+            // Returns once no callback is running any more, so the callback can go.
+            CM_Unregister_Notification(self.handle);
+            drop(Box::from_raw(self.callback));
+        }
+    }
+}
+
 /// Paths of present WinUSB interfaces we registered, with their node's instance ID.
 pub fn our_interfaces() -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -673,4 +879,19 @@ pub fn our_interfaces() -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::section_matches;
+
+    #[test]
+    fn recorded_section_matches_its_inf_entry() {
+        assert!(section_matches("HID_Inst.NT", "HID_Inst"));
+        assert!(section_matches("hid_inst.nt", "HID_Inst"));
+        assert!(section_matches("HID_Inst", "HID_Inst"));
+        assert!(!section_matches("HID_Inst2.NT", "HID_Inst"));
+        assert!(!section_matches("HID_Inst.NT", "HID_Inst.NTamd64"));
+        assert!(!section_matches("HID_Inst.NT", ""));
+    }
 }
